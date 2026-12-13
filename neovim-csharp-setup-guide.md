@@ -2,6 +2,10 @@
 
 Complete setup guide for configuring Neovim 0.11+ as a full-featured C# IDE on Debian Trixie (testing).
 
+> **Superseded for the language server (December 2026):** the setup in use now runs the Roslyn
+> LSP instead of OmniSharp — see [neovim-csharp-roslyn-cachyos.md](neovim-csharp-roslyn-cachyos.md).
+> This guide is still valid for building Neovim on Debian and for the general LazyVim notes.
+
 ## Prerequisites
 
 - Debian Trixie (testing)
