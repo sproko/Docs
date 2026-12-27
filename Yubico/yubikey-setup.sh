@@ -11,6 +11,7 @@
 # Run as regular user (sudo is used where needed).
 #
 #   chmod +x yubikey-setup.sh
+#   ./yubikey-setup.sh                # menu (start here)
 #   ./yubikey-setup.sh --full         # packages + PIN + SSH keys for each YubiKey
 #   ./yubikey-setup.sh --packages     # packages + pcscd only
 #   ./yubikey-setup.sh --pin          # set/check the FIDO2 PIN on each key
@@ -18,6 +19,9 @@
 #   ./yubikey-setup.sh --restore      # new PC: pull resident SSH keys off a key
 #   ./yubikey-setup.sh --pam-sudo     # opt-in: touch YubiKey for sudo
 #   ./yubikey-setup.sh --check-only   # health check, changes nothing
+#
+# Second PC, same YubiKey: use the menu's "Add this machine" (or --restore), not
+# --ssh/--full. Those create keys; they skip a YubiKey that already has yours.
 #
 # Multiple keys (carry key + backups): the per-key steps loop, asking you to
 # insert ONE key at a time. Do every key, backups included — a backup that
@@ -45,11 +49,37 @@ for arg in "$@"; do
     esac
 done
 
+# No arguments at a terminal: menu. Anything else unrecognised (--help, or no
+# arguments from a pipe/script) still prints the usage text below.
+if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    echo ""
+    echo "YubiKey setup — $(hostname)"
+    echo ""
+    echo "  1) Add this machine to a YubiKey that is already set up"
+    echo "     (packages, copy its SSH key here, check — creates nothing on the key)"
+    echo "  2) Set up a new YubiKey (PIN, SSH key, check)"
+    echo "  3) Touch for sudo"
+    echo "  4) Check only (changes nothing)"
+    echo "  q) Quit"
+    echo ""
+    while [ -z "$MODE" ]; do
+        read -r -p "  Choose [1-4, q]: " choice || exit 0
+        case $choice in
+            1)   MODE="add" ;;
+            2)   MODE="new" ;;
+            3)   MODE="pam" ;;
+            4)   MODE="check" ;;
+            q|Q) exit 0 ;;
+            *)   echo "  Please enter 1, 2, 3, 4 or q." ;;
+        esac
+    done
+fi
+
 if [ -z "$MODE" ]; then
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
     echo ""
     echo "  --ssh-app=NAME   Label for resident SSH keys (default: ssh:\$USER)."
-    echo "                   Keys with the same label on one YubiKey overwrite each other."
+    echo "                   A label already on the YubiKey is skipped, never replaced."
     exit 1
 fi
 
@@ -153,12 +183,39 @@ do_pin() {
     for_each_key pin_for_key
 }
 
+# Is it safe to create a resident SSH key on this YubiKey? 0 = yes.
+# A file check in ~/.ssh isn't enough: on a second PC the file is missing but the
+# key is on the YubiKey, and creating it again with the same label replaces it.
+ssh_slot_free() {
+    local serial="$1" csv apps
+    echo "  Checking $serial for existing SSH keys — ykman will ask for the PIN."
+    csv=$(ykman --device "$serial" fido credentials list --csv) || csv=""
+    # The header row is printed even with no credentials, so its absence means the
+    # listing failed (wrong PIN, no PIN, old ykman), not that the key is empty.
+    if [[ "$csv" != credential_id,rp_id,* ]]; then
+        fail "Could not list the credentials on $serial — not creating an SSH key"
+        return 1
+    fi
+    apps=$(echo "$csv" | tr -d '\r"' | cut -d, -f2 | grep '^ssh:')
+    if echo "$apps" | grep -qxF -- "$SSH_APP"; then
+        warn "YubiKey $serial already has an SSH key '$SSH_APP' — leaving it alone"
+        echo "    To use it on this PC, run ./yubikey-setup.sh and pick"
+        echo "    \"Add this machine to a YubiKey that is already set up\" (or use --restore)."
+        return 1
+    fi
+    if [ -n "$apps" ]; then
+        warn "YubiKey $serial already has other SSH keys: $(echo "$apps" | paste -sd' ')"
+        confirm "Add a separate key '$SSH_APP' next to them?" || return 1
+    fi
+}
+
 ssh_for_key() {
     local serial="$1" file="$SSH_DIR/id_ed25519_sk_$serial"
     if [ -f "$file" ]; then
         warn "$file already exists — skipping (delete it to regenerate)"
         return
     fi
+    ssh_slot_free "$serial" || return
     echo "  Creating resident key '$SSH_APP' — enter the PIN, then touch the key when it blinks."
     if ssh-keygen -t ed25519-sk -O resident -O verify-required \
         -O application="$SSH_APP" -C "$SSH_COMMENT-$serial" -f "$file" -N ""; then
@@ -180,6 +237,43 @@ do_ssh() {
     echo "  Add an IdentityFile line per key in ~/.ssh/config so any key works."
 }
 
+# Same SSH key? Compares public keys: the private files differ on every download.
+same_pub() {
+    [ -f "$1" ] && [ -f "$2" ] \
+        && [ "$(awk '{print $1, $2; exit}' "$1")" = "$(awk '{print $1, $2; exit}' "$2")" ]
+}
+
+# Moves one downloaded key pair into ~/.ssh, never replacing a file unasked.
+install_restored() {
+    local f="$1" serial="$2" dest d
+    local short="$SSH_DIR/id_ed25519_sk_$serial"
+    local long="$SSH_DIR/$(basename "$f")_$serial"
+    for d in "$short" "$long"; do
+        if [ -e "$d" ] && same_pub "$f.pub" "$d.pub"; then
+            ok "Already on this PC: $d"
+            return
+        fi
+    done
+    dest="$short"
+    [ -e "$short" ] || [ -e "$short.pub" ] && dest="$long"
+    if [ -e "$dest" ] || [ -e "$dest.pub" ]; then
+        warn "$dest already exists and is a different key"
+        confirm "Replace it? (the old files are kept as .bak-<date>)" \
+            || { warn "Kept $dest — this key was not restored"; return; }
+        local stamp; stamp=$(date +%Y%m%d%H%M%S)
+        for d in "$dest" "$dest.pub"; do
+            [ -e "$d" ] || continue
+            mv "$d" "$d.bak-$stamp" || { fail "Could not back up $d"; return; }
+        done
+    fi
+    if mv "$f" "$dest" && mv "$f.pub" "$dest.pub" && chmod 600 "$dest"; then
+        ok "Restored $dest"
+        echo "    To use it, add to ~/.ssh/config:  IdentityFile $dest"
+    else
+        fail "Could not write $dest"
+    fi
+}
+
 do_restore() {
     step "Restoring resident SSH keys from a YubiKey onto this PC"
     mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
@@ -188,19 +282,17 @@ do_restore() {
     local tmp; tmp=$(mktemp -d)
     # ssh-keygen -K writes the handles into the current directory.
     if (cd "$tmp" && ssh-keygen -K -N ""); then
-        local f
+        local f found=0
         for f in "$tmp"/id_*_sk_rk*; do
-            [[ "$f" == *.pub ]] && continue
-            local dest="$SSH_DIR/id_ed25519_sk_$serial"
-            [ -f "$dest" ] && dest="$SSH_DIR/$(basename "$f")_$serial"
-            mv "$f" "$dest" && mv "$f.pub" "$dest.pub"
-            chmod 600 "$dest"
-            ok "Restored $dest"
+            [[ "$f" == *.pub ]] || [ ! -f "$f" ] && continue
+            found=1
+            install_restored "$f" "$serial"
         done
+        [ "$found" -eq 1 ] || fail "No resident SSH keys on $serial"
     else
         fail "Nothing restored (wrong PIN, or no resident keys on $serial)"
     fi
-    rmdir "$tmp" 2>/dev/null
+    rm -rf "$tmp"   # may still hold handles that were not installed
 }
 
 pam_for_key() {
@@ -277,6 +369,10 @@ do_check() {
 # ============================================================================
 case $MODE in
     full)     do_packages; do_pin; do_ssh; do_check ;;
+    # add must stay free of do_pin/do_ssh: it only reads from the YubiKey.
+    add)      do_packages; do_restore; do_check ;;
+    new)      command -v ykman >/dev/null || do_packages
+              do_pin; do_ssh; do_check ;;
     packages) do_packages ;;
     pin)      do_pin ;;
     ssh)      do_ssh ;;
