@@ -20,6 +20,8 @@
 #   ./yubikey-setup.sh --connect      # let the YubiKey log in to another box from here
 #                                     # (or --connect=[user@]host)
 #   ./yubikey-setup.sh --sshd         # let other boxes SSH into this one
+#   ./yubikey-setup.sh --join         # let every box you can reach reach the others
+#   ./yubikey-setup.sh --list         # your boxes, and which are connected right now
 #   ./yubikey-setup.sh --pam-sudo     # opt-in: touch YubiKey for sudo
 #   ./yubikey-setup.sh --check-only   # health check, changes nothing
 #
@@ -51,6 +53,8 @@ for arg in "$@"; do
         --connect)     MODE="connect" ;;
         --connect=*)   MODE="connect"; CONNECT_ARG="${arg#*=}"; CONNECT_GIVEN=1 ;;
         --sshd)        MODE="sshd" ;;
+        --join)        MODE="join" ;;
+        --list)        MODE="list" ;;
         --pam-sudo)    MODE="pam" ;;
         --check-only)  MODE="check" ;;
         --ssh-app=*)   SSH_APP_ARG="${arg#*=}" ;;
@@ -71,10 +75,13 @@ if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
     echo "  5) Connect this machine to another box"
     echo "     (copy the public key there, test it, update ~/.ssh/config)"
     echo "  6) Let other boxes connect to this one (starts the SSH server)"
+    echo "  7) Join all my boxes together"
+    echo "     (sets up every box this one can reach, so each can reach the others)"
+    echo "  8) List my boxes, and which are connected right now (changes nothing)"
     echo "  q) Quit"
     echo ""
     while [ -z "$MODE" ]; do
-        read -r -p "  Choose [1-6, q]: " choice || exit 0
+        read -r -p "  Choose [1-8, q]: " choice || exit 0
         case $choice in
             1)   MODE="add" ;;
             2)   MODE="new" ;;
@@ -82,14 +89,16 @@ if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
             4)   MODE="check" ;;
             5)   MODE="connect" ;;
             6)   MODE="sshd" ;;
+            7)   MODE="join" ;;
+            8)   MODE="list" ;;
             q|Q) exit 0 ;;
-            *)   echo "  Please enter a number from 1 to 6, or q." ;;
+            *)   echo "  Please enter a number from 1 to 8, or q." ;;
         esac
     done
 fi
 
 if [ -z "$MODE" ]; then
-    sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
     echo ""
     echo "  --ssh-app=NAME   Label for resident SSH keys (default: ssh:\$USER)."
     echo "                   A label already on the YubiKey is skipped, never replaced."
@@ -165,10 +174,26 @@ for_each_key() {
 # ============================================================================
 # STEPS
 # ============================================================================
+# Old package lists name files the mirrors have deleted (404). Refreshing the lists
+# alone risks a half-updated Arch system, so the retry is a full update, asked first.
+offer_update() {  # offer_update <box>
+    warn "The install failed on $1. Its package lists are probably out of date (404 errors)."
+    echo "  A full update usually fixes that. It updates every package on $1, asks"
+    echo "  before it starts, and may need a reboot afterwards."
+    confirm "Run the full update (sudo pacman -Syu) and try again?"
+}
+
 do_packages() {
     step "Installing packages: ${PACKAGES[*]}"
-    sudo pacman -S --needed --noconfirm "${PACKAGES[@]}" && ok "Packages installed" \
-        || fail "pacman failed"
+    if pacman -Q "${PACKAGES[@]}" &>/dev/null; then
+        ok "Already installed"
+    elif sudo pacman -S --needed --noconfirm "${PACKAGES[@]}" \
+        || { offer_update "$HOSTNAME" && sudo pacman -Syu --needed "${PACKAGES[@]}"; }; then
+        ok "Packages installed"
+    else
+        fail "The packages are not installed, so stopping here. Fix pacman, then run this again."
+        return 1
+    fi
 
     step "Enabling pcscd (needed for ykman PIV/OATH)"
     sudo systemctl enable --now pcscd.socket && ok "pcscd.socket enabled" \
@@ -353,9 +378,11 @@ host_in_config() {
         END { exit !found }' "$SSH_CONFIG"
 }
 
-config_block() {  # config_block <host> <user>, uses KEYS
+config_block() {  # config_block <host> <user> [address] [port], uses KEYS
     local k
     echo "Host $1"
+    [ -n "${3:-}" ] && [ "$3" != "$1" ] && echo "    HostName $3"
+    [ -n "${4:-}" ] && [ "$4" != 22 ] && echo "    Port $4"
     echo "    User $2"
     for k in "${KEYS[@]}"; do echo "    IdentityFile ~/.ssh/$(basename "$k")"; done
     echo "    IdentitiesOnly yes"
@@ -373,8 +400,28 @@ check_config() {  # check_config <host> <user>
     return $bad
 }
 
+append_config() {  # append_config <text>: backs up, then adds at the end
+    local bak existed=0
+    if [ -e "$SSH_CONFIG" ]; then
+        existed=1
+        bak="$SSH_CONFIG.bak-$(date +%Y%m%d%H%M%S)"
+        # Two runs in one second: keep the first backup, it is the older content.
+        [ -e "$bak" ] || cp -pL "$SSH_CONFIG" "$bak" \
+            || { fail "Could not back up $SSH_CONFIG — not changed"; return 1; }
+        ok "Backup: $bak"
+    fi
+    # >> rather than replacing the file: a symlinked config stays a symlink.
+    {
+        if [ "$existed" -eq 1 ] && [ -s "$SSH_CONFIG" ]; then
+            [ -n "$(tail -c1 "$SSH_CONFIG")" ] && echo ""
+            echo ""
+        fi
+        echo "$1"
+    } >> "$SSH_CONFIG" && chmod 600 "$SSH_CONFIG" || { fail "Could not write $SSH_CONFIG"; return 1; }
+}
+
 update_config() {  # update_config <host> <user>
-    local host="$1" user="$2" block existed=0
+    local host="$1" user="$2" block
     block=$(config_block "$host" "$user")
     if host_in_config "$host"; then
         if check_config "$host" "$user"; then
@@ -394,20 +441,7 @@ update_config() {  # update_config <host> <user>
     echo ""
     confirm "Add it?" || { warn "Config not changed"; return; }
 
-    if [ -e "$SSH_CONFIG" ]; then
-        existed=1
-        local bak; bak="$SSH_CONFIG.bak-$(date +%Y%m%d%H%M%S)"
-        cp -pL "$SSH_CONFIG" "$bak" || { fail "Could not back up $SSH_CONFIG — not changed"; return; }
-        ok "Backup: $bak"
-    fi
-    # >> rather than replacing the file: a symlinked config stays a symlink.
-    {
-        if [ "$existed" -eq 1 ] && [ -s "$SSH_CONFIG" ]; then
-            [ -n "$(tail -c1 "$SSH_CONFIG")" ] && echo ""
-            echo ""
-        fi
-        echo "$block"
-    } >> "$SSH_CONFIG" && chmod 600 "$SSH_CONFIG" || { fail "Could not write $SSH_CONFIG"; return; }
+    append_config "$block" || return
 
     if check_config "$host" "$user"; then
         ok "Added — from now on: ssh $host"
@@ -485,6 +519,227 @@ do_connect() {
         echo ""
         confirm "Connect to another box?" || return
     done
+}
+
+# --- option 7 -----------------------------------------------------------------
+
+# Boxes in ~/.ssh/config that log in with a YubiKey key; one "name user address port" per line.
+yubikey_boxes() {
+    local h got
+    [ -f "$SSH_CONFIG" ] || return
+    awk '{ sub(/^[ \t]+/, ""); sub(/\r$/, "") }
+         tolower($0) ~ /^host[ \t=]/ {
+             sub(/^[A-Za-z]+[ \t]*=?[ \t]*/, ""); gsub(/"/, "")
+             n = split($0, a, /[ \t]+/); for (i = 1; i <= n; i++) if (!seen[a[i]]++) print a[i] }' "$SSH_CONFIG" |
+    while read -r h; do
+        valid_host "$h" && [ "$h" != "$HOSTNAME" ] || continue   # also drops wildcards
+        got=$(ssh -G "$h" 2>/dev/null </dev/null)
+        echo "$got" | grep -q '^identityfile .*/id_ed25519_sk_' || continue
+        echo "$got" | awk -v h="$h" '$1=="user"{u=$2} $1=="hostname"{a=$2} $1=="port"{p=$2}
+            END { if (u != "git") print h, u, a, p }'
+    done
+}
+
+authorize_key() {  # authorize_key <pub file>: let that key log in to this box
+    local auth="$SSH_DIR/authorized_keys" blob
+    blob=$(awk '{print $2; exit}' "$1")
+    [ -n "$blob" ] || return 1
+    grep -qsF -- "$blob" "$auth" && return 0
+    { [ -s "$auth" ] && [ -n "$(tail -c1 "$auth")" ] && echo ""; cat "$1"; } >> "$auth" \
+        && chmod 600 "$auth" && ok "$HOSTNAME now accepts $(basename "$1" .pub)"
+}
+
+# Runs ON each box, sent over ssh by join_payload. Installs the key files that came
+# along (FILES: name, private, public in base64) and adds PEERS to its SSH config.
+join_here() {
+    local i name priv pub dest text="" host user addr port
+    mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR" || { fail "Could not create $SSH_DIR"; return; }
+    umask 077
+    KEYS=()
+    for ((i = 0; i < ${#FILES[@]}; i += 3)); do
+        name="${FILES[i]}"; dest="$SSH_DIR/$name"
+        priv=$(mktemp) && pub=$(mktemp) || { fail "Could not create a temporary file"; return; }
+        echo "${FILES[i+1]}" | base64 -d > "$priv"; echo "${FILES[i+2]}" | base64 -d > "$pub"
+        if [ -e "$dest" ] && same_pub "$pub" "$dest.pub"; then
+            ok "Key file already there: $name"; KEYS+=("$dest")
+        elif [ -e "$dest" ] || { [ -e "$dest.pub" ] && ! same_pub "$pub" "$dest.pub"; }; then
+            fail "A different $name is already there — left alone"
+        elif cp "$priv" "$dest" && cp "$pub" "$dest.pub" && chmod 600 "$dest"; then
+            ok "Key file copied: $name"; KEYS+=("$dest")
+        else
+            fail "Could not write $dest"
+        fi
+        rm -f "$priv" "$pub"
+    done
+    [ "${#KEYS[@]}" -gt 0 ] || return
+    for i in "${KEYS[@]}"; do authorize_key "$i.pub"; done
+
+    while read -r host user addr port; do
+        [ -n "$host" ] || continue
+        if host_in_config "$host"; then
+            check_config "$host" "$user" && ok "Already set up for $host" \
+                || warn "Already has its own SSH config entry for $host — left alone"
+        else
+            text+="${text:+$'\n\n'}$(config_block "$host" "$user" "$addr" "$port")"
+        fi
+    done <<< "$PEERS"
+    if [ -n "$text" ]; then
+        append_config "$text" || return
+        while read -r host user addr port; do
+            [[ "$text" == *"Host $host"$'\n'* ]] || continue
+            check_config "$host" "$user" && ok "Added $host" \
+                || warn "Added $host, but an earlier entry in the SSH config overrides part of it"
+        done <<< "$PEERS"
+    fi
+    while read -r host user addr port; do
+        [ -n "$host" ] || continue
+        timeout 5 bash -c "exec 3<>/dev/tcp/$addr/$port" 2>/dev/null \
+            || warn "Can't reach $host from here (off, name not found, or its firewall blocks SSH)"
+    done <<< "$PEERS"
+}
+
+join_payload() {  # join_payload <peers>: prints the script that a box runs
+    local PEERS="$1" FILES=() k
+    for k in "${KEYS[@]}"; do
+        FILES+=("$(basename "$k")" "$(base64 -w0 "$k")" "$(base64 -w0 "$k.pub")")
+    done
+    echo 'set -uo pipefail; FAILURES=0; HOSTNAME=${HOSTNAME:-$(uname -n)}'
+    echo 'SSH_DIR="$HOME/.ssh"; SSH_CONFIG="$SSH_DIR/config"'
+    declare -p RED GRN YLW RST PEERS FILES
+    declare -f ok warn fail same_pub host_in_config config_block check_config \
+        append_config authorize_key join_here
+    echo 'join_here; exit $(( FAILURES > 0 ))'
+}
+
+join_box() {  # join_box <name> <peers> <socket>; 0 = done, 1 = problem, 2 = no connection
+    local box="$1" peers="$2" sock="$3" rc=0
+    echo "  Enter the PIN and touch the YubiKey when asked."
+    # One login, reused for every step below, then closed.
+    ssh -fN -o ControlMaster=yes -o ControlPath="$sock" -o ControlPersist=no \
+        -o ConnectTimeout=8 "$box" || return 2
+    local mux=(ssh -o ControlMaster=no -o ControlPath="$sock")
+    if ! "${mux[@]}" -n "$box" "pacman -Q ${PACKAGES[*]} >/dev/null 2>&1"; then
+        if confirm "$box is missing YubiKey packages. Install them? (asks for the sudo password there)"; then
+            local after="systemctl enable --now pcscd.socket && udevadm control --reload-rules && udevadm trigger"
+            if "${mux[@]}" -t "$box" "sudo sh -c 'pacman -S --needed --noconfirm ${PACKAGES[*]} && $after'" \
+                || { offer_update "$box" && "${mux[@]}" -t "$box" "sudo sh -c 'pacman -Syu --needed ${PACKAGES[*]} && $after'"; }; then
+                ok "Packages installed"
+            else
+                fail "The packages are not installed on $box"; rc=1
+            fi
+        else
+            warn "Skipped — the YubiKey won't work when plugged into $box until they are installed"
+            rc=1
+        fi
+    fi
+    join_payload "$peers" | "${mux[@]}" "$box" bash -s || rc=1
+    "${mux[@]}" -O exit "$box" 2>/dev/null
+    return $rc
+}
+
+do_join() {
+    step "Join all my boxes together"
+    KEYS=()
+    choose_keys || return
+    local boxes=() line
+    while read -r line; do [ -n "$line" ] && boxes+=("$line"); done < <(yubikey_boxes)
+    if [ "${#boxes[@]}" -eq 0 ]; then
+        fail "No boxes in $SSH_CONFIG use the YubiKey yet — run option 5 for each one first"
+        return
+    fi
+    echo "  Boxes: $HOSTNAME (this one)"
+    for line in "${boxes[@]}"; do echo "         ${line%% *}"; done
+    echo ""
+    echo "  This will:"
+    echo "    - let your YubiKey log in to $HOSTNAME"
+    echo "    - on each other box: copy the YubiKey key file, install the YubiKey packages"
+    echo "      if they're missing (asks first), and add the other boxes to ~/.ssh/config"
+    echo "  It creates no key and changes nothing on the YubiKey. Existing SSH config"
+    echo "  entries and different key files are left alone."
+    confirm "Go ahead?" || return
+
+    if ! systemctl is-active --quiet sshd; then
+        warn "The SSH server isn't running here, so the others can't reach $HOSTNAME yet (option 6)"
+    fi
+    local k
+    for k in "${KEYS[@]}"; do authorize_key "$k.pub" || fail "Could not update $SSH_DIR/authorized_keys"; done
+
+    local tmp; tmp=$(mktemp -d) && [ -d "$tmp" ] || { fail "Could not create a temporary folder"; return; }
+    local i j name peers done_=() problem=() skipped=()
+    for i in "${!boxes[@]}"; do
+        name="${boxes[$i]%% *}"
+        peers="$HOSTNAME $USER $HOSTNAME 22"
+        for j in "${!boxes[@]}"; do [ "$i" = "$j" ] || peers+=$'\n'"${boxes[$j]}"; done
+        step "$name"
+        join_box "$name" "$peers" "$tmp/$i"
+        case $? in
+            0) done_+=("$name") ;;
+            2) warn "Could not connect to $name — skipped"; skipped+=("$name") ;;
+            *) problem+=("$name") ;;
+        esac
+    done
+    rm -rf "$tmp"
+
+    step "Summary"
+    [ "${#done_[@]}" -gt 0 ] && ok "Joined: ${done_[*]}"
+    [ "${#problem[@]}" -gt 0 ] && fail "Needs a look (see above): ${problem[*]}"
+    [ "${#skipped[@]}" -gt 0 ] && fail "Not reached: ${skipped[*]} — switch on, then run this again"
+    echo "  The first time one box connects to another, ssh asks whether to trust it."
+    echo "  New box later: option 6 on it, option 5 from here, then this again."
+}
+
+# --- option 8 -----------------------------------------------------------------
+
+# Prints "place name user state ips" for one box. Only opens the port, so no login.
+probe_box() {  # probe_box <place> <name> <user> <address> <port>
+    local state=off ips
+    timeout 3 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$4" "$5" 2>/dev/null && state=on
+    ips=$(timeout 3 getent ahosts "$4" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd,)
+    echo "$1 $2 $3 $state ${ips:-$4}"
+}
+
+# Reads peer addresses, prints one line per machine: its name if known, and how many.
+show_peers() {  # show_peers <probe_box lines>
+    local n ip name found=0
+    while read -r n ip; do
+        found=1
+        name=$(awk -v ip="$ip" '{ k = split($5, a, ","); for (i = 1; i <= k; i++) if (a[i] == ip) { print $2; exit } }' <<< "$1")
+        [ -n "$name" ] || name=$(timeout 2 getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}')
+        [ "$n" -gt 1 ] && n=" — $n connections" || n=""
+        echo "    ${name:-$ip}${name:+ ($ip)}$n"
+    done < <(sort | uniq -c)
+    [ "$found" -eq 1 ] || echo "    none"
+}
+
+do_list() {
+    step "Boxes set up on $HOSTNAME"
+    local boxes=() line i probes="" name user state ports=22
+    while read -r line; do [ -n "$line" ] && boxes+=("$line"); done < <(yubikey_boxes)
+    if [ "${#boxes[@]}" -eq 0 ]; then
+        warn "None yet — option 5 (--connect) adds one"
+    else
+        # shellcheck disable=SC2086  # each line is "name user address port"
+        probes=$(for i in "${!boxes[@]}"; do probe_box "$i" ${boxes[$i]} & done; wait)
+        probes=$(sort -n <<< "$probes")
+        while read -r _ name user state _; do
+            line=$(printf '%-20s user %-12s' "$name" "$user")
+            [ "$state" = on ] && ok "$line SSH is on" || warn "$line not answering"
+        done <<< "$probes"
+        for line in "${boxes[@]}"; do ports+=" ${line##* }"; done
+    fi
+
+    step "SSH connections open right now"
+    local open
+    open=$(ss -Htn state established 2>/dev/null) || { fail "Could not list connections (ss)"; return; }
+    # Lines become "local-port peer-port peer-address". Incoming means port 22 here:
+    # reading a custom sshd port needs root.
+    open=$(awk '{ l = $3; p = $4; a = p; sub(/.*:/, "", l); sub(/.*:/, "", p); sub(/:[^:]*$/, "", a)
+                  gsub(/[][]/, "", a); sub(/%.*/, "", a); sub(/^::ffff:/, "", a); print l, p, a }' <<< "$open")
+    echo "  From $HOSTNAME to:"
+    awk -v ports="$ports" 'BEGIN { n = split(ports, x, " "); for (i = 1; i <= n; i++) want[x[i]] }
+                           $2 in want && $1 != 22 { print $3 }' <<< "$open" | show_peers "$probes"
+    echo "  To $HOSTNAME from:"
+    awk '$1 == 22 { print $3 }' <<< "$open" | show_peers "$probes"
 }
 
 do_sshd() {
@@ -583,18 +838,19 @@ do_check() {
 # MAIN
 # ============================================================================
 case $MODE in
-    full)     do_packages; do_pin; do_ssh; do_check ;;
+    full)     do_packages && { do_pin; do_ssh; do_check; } ;;
     # add must stay free of do_pin/do_ssh: it only reads from the YubiKey.
-    add)      do_packages; do_restore; do_check
+    add)      do_packages && { do_restore; do_check; }
               [ "$FAILURES" -eq 0 ] && echo "  Next: option 5 (--connect) to reach another box from here." ;;
-    new)      command -v ykman >/dev/null || do_packages
-              do_pin; do_ssh; do_check ;;
+    new)      { command -v ykman >/dev/null || do_packages; } && { do_pin; do_ssh; do_check; } ;;
     packages) do_packages ;;
     pin)      do_pin ;;
     ssh)      do_ssh ;;
     restore)  do_restore ;;
     connect)  do_connect ;;
     sshd)     do_sshd ;;
+    join)     do_join ;;
+    list)     do_list ;;
     pam)      do_pam ;;
     check)    do_check ;;
 esac
