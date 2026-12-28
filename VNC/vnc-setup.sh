@@ -175,18 +175,20 @@ find_wayland_env() {
     [ -n "$WAYLAND_DISPLAY" ] && [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]
 }
 
-# Same for X11: the display, plus the cookie SDDM keeps in /run/user/<uid>/xauth_*
-# (or ~/.Xauthority from startx), or the X server refuses the connection.
+# Same for X11. Take DISPLAY and XAUTHORITY from the running window manager:
+# the cookie's location depends on the login manager (SDDM on cachyos uses
+# /tmp/xauth_*), and the lowest /tmp/.X11-unix socket may be gamescope's
+# nested X server rather than the desktop.
 find_x11_env() {
-    if [ -z "${DISPLAY:-}" ]; then
-        local sock; sock=$(find /tmp/.X11-unix -maxdepth 1 -name 'X[0-9]*' -type s \
-            -printf '%f\n' 2>/dev/null | sort -V | head -1)
-        [ -n "$sock" ] && export DISPLAY=":${sock#X}"
-    fi
-    if [ -z "${XAUTHORITY:-}" ]; then
-        local xa; xa=$(find "/run/user/$(id -u)" -maxdepth 1 -name 'xauth_*' 2>/dev/null | head -1)
-        [ -z "$xa" ] && [ -f "$HOME/.Xauthority" ] && xa="$HOME/.Xauthority"
-        [ -n "$xa" ] && export XAUTHORITY="$xa"
+    local pid line
+    pid=$(pgrep -u "$USER" -x 'i3|openbox|xfwm4|bspwm|awesome|dwm|qtile' | head -1)
+    if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then
+        while IFS= read -r -d '' line; do
+            case $line in
+                DISPLAY=*)    export DISPLAY="${line#DISPLAY=}" ;;
+                XAUTHORITY=*) export XAUTHORITY="${line#XAUTHORITY=}" ;;
+            esac
+        done < "/proc/$pid/environ"
     fi
     [ -n "${DISPLAY:-}" ]
 }
