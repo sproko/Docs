@@ -1,13 +1,19 @@
 #!/bin/bash
-# VNC Remote Desktop Setup — CachyOS + Hyprland
+# VNC Remote Desktop Setup — CachyOS + Hyprland or i3
 #
-# Shares this box's live Hyprland session over VNC using wayvnc, so you can
-# reach it from another Linux box (TigerVNC `vncviewer`) or Windows (TigerVNC
-# Viewer). Real RDP isn't an option here: the Linux RDP servers either need
-# GNOME/KDE or start a separate X session instead of showing your desktop.
+# Shares this box's live desktop over VNC, so you can reach it from another
+# Linux box (TigerVNC `vncviewer`) or Windows (TigerVNC Viewer):
+#   Hyprland (Wayland)  wayvnc
+#   i3 / X11            x0vncserver (ships with tigervnc)
+# A box with both desktops (e.g. cachyos's i3 couch session) gets both set up,
+# and whichever session is running is the one served. Real RDP isn't an option:
+# the Linux RDP servers either need GNOME/KDE or start a separate session
+# instead of showing your desktop.
 #
-# Security: username + password, encrypted with RSA-AES (TigerVNC supports it
-# on Linux and Windows), and the firewall only lets the home LAN reach the port.
+# Security: password login over an encrypted connection (wayvnc: username +
+# password with RSA-AES; x0vncserver: VNC password inside TLS — only its first
+# 8 characters count, a VNC protocol limit), and the firewall only lets the home
+# LAN reach the port.
 # Nothing is exposed to the internet; from outside, use an SSH tunnel:
 #   ssh -L 5900:localhost:5900 <box>   then   vncviewer localhost
 #
@@ -16,18 +22,19 @@
 #   chmod +x vnc-setup.sh
 #   ./vnc-setup.sh                 # menu (start here)
 #   ./vnc-setup.sh --full          # packages, config, firewall, autostart, start
-#   ./vnc-setup.sh --password      # set a new password and restart wayvnc
-#   ./vnc-setup.sh --start         # start (or restart) wayvnc now
+#   ./vnc-setup.sh --password      # set a new password and restart the server
+#   ./vnc-setup.sh --start         # start (or restart) the server now
 #   ./vnc-setup.sh --connect       # connect to another box with vncviewer
 #   ./vnc-setup.sh --remove        # stop, close the firewall, drop autostart
 #   ./vnc-setup.sh --check-only    # health check, changes nothing
 #
-# Works over SSH too: --full / --start find the logged-in Hyprland session's
-# Wayland socket, so you can set up a box you aren't sitting at.
+# Works over SSH too: --full / --start find the logged-in session's Wayland
+# socket or X display, so you can set up a box you aren't sitting at.
 #
-# The config (~/.config/wayvnc/) holds the password and stays machine-local;
-# keep it out of dotfiles. The autostart line in hyprland.lua is safe to share:
-# it only runs on boxes that have wayvnc and their own config.
+# The passwords (~/.config/wayvnc/config, ~/.config/tigervnc/passwd) stay
+# machine-local; keep them out of dotfiles. The autostart lines in hyprland.lua
+# and the i3 config are safe to share: they only run on boxes that have the
+# server installed and their own password file.
 #
 # Deliberately no `set -e`: checks should keep going and report, not die on
 # the first failure.
@@ -78,21 +85,23 @@ if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
 fi
 
 if [ -z "$MODE" ]; then
-    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 fi
 
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-PACKAGES=(wayvnc tigervnc)
 PORT=5900
 CONF_DIR="$HOME/.config/wayvnc"
 CONF="$CONF_DIR/config"
 RSA_KEY="$CONF_DIR/rsa_key.pem"
+X11_DIR="$HOME/.config/tigervnc"
+X11_PASSWD="$X11_DIR/passwd"
 HYPR_LUA="$HOME/.config/hypr/hyprland.lua"
 HYPR_CONF="$HOME/.config/hypr/hyprland.conf"
-UFW_COMMENT="wayvnc LAN"
+I3_CONF="$HOME/.config/i3/config"
+UFW_COMMENT="VNC LAN"
 # Marks lines this script added, so --remove takes out only its own.
 MARKER="added by vnc-setup.sh"
 
@@ -127,6 +136,33 @@ firewall_kind() {
 
 is_listening() { ss -ltn "sport = :$PORT" | grep -q LISTEN; }
 
+# Which desktops this box has a config for. Decides what setup prepares, so a
+# box that boots into either one works whichever it's in.
+has_hyprland() { [ -f "$HYPR_LUA" ] || [ -f "$HYPR_CONF" ]; }
+# i3 also needs to be installed: dotfiles carry an i3 config onto boxes that never run it.
+has_i3()       { [ -f "$I3_CONF" ] && command -v i3 >/dev/null; }
+
+# The desktop running right now, which decides which server --start launches.
+running_session() {
+    if pgrep -u "$USER" -x Hyprland >/dev/null; then echo wayland
+    elif pgrep -u "$USER" -x 'i3|openbox|xfwm4|bspwm|awesome|dwm|qtile' >/dev/null; then echo x11
+    else echo none; fi
+}
+
+wanted_packages() {
+    local p=(tigervnc)  # viewer everywhere, and x0vncserver for X11
+    has_hyprland && p+=(wayvnc)
+    echo "${p[@]}"
+}
+
+stop_servers() {
+    local s
+    for s in wayvnc x0vncserver; do
+        pgrep -u "$USER" -x "$s" >/dev/null && pkill -u "$USER" -x "$s" && ok "Stopped the running $s"
+    done
+    sleep 1
+}
+
 # Over SSH there's no WAYLAND_DISPLAY; borrow the logged-in session's socket so
 # wayvnc can attach to the live desktop.
 find_wayland_env() {
@@ -137,6 +173,22 @@ find_wayland_env() {
         export WAYLAND_DISPLAY
     fi
     [ -n "$WAYLAND_DISPLAY" ] && [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]
+}
+
+# Same for X11: the display, plus the cookie SDDM keeps in /run/user/<uid>/xauth_*
+# (or ~/.Xauthority from startx), or the X server refuses the connection.
+find_x11_env() {
+    if [ -z "${DISPLAY:-}" ]; then
+        local sock; sock=$(find /tmp/.X11-unix -maxdepth 1 -name 'X[0-9]*' -type s \
+            -printf '%f\n' 2>/dev/null | sort -V | head -1)
+        [ -n "$sock" ] && export DISPLAY=":${sock#X}"
+    fi
+    if [ -z "${XAUTHORITY:-}" ]; then
+        local xa; xa=$(find "/run/user/$(id -u)" -maxdepth 1 -name 'xauth_*' 2>/dev/null | head -1)
+        [ -z "$xa" ] && [ -f "$HOME/.Xauthority" ] && xa="$HOME/.Xauthority"
+        [ -n "$xa" ] && export XAUTHORITY="$xa"
+    fi
+    [ -n "${DISPLAY:-}" ]
 }
 
 # Reads a password twice (hidden); empty input means "generate one". Echoes it.
@@ -156,6 +208,11 @@ read_password() {
         [ "$p1" = "$p2" ] && { echo "$p1"; return; }
         echo "  They didn't match, try again." >&2
     done
+}
+
+write_x11_passwd() {  # write_x11_passwd PASSWORD
+    mkdir -p "$X11_DIR" && chmod 700 "$X11_DIR"
+    ( umask 077; printf '%s\n' "$1" | vncpasswd -f > "$X11_PASSWD" )
 }
 
 write_config() {  # write_config PASSWORD
@@ -179,38 +236,59 @@ EOF
 do_packages() {
     step "Packages"
     if ! command -v pacman >/dev/null; then
-        warn "No pacman here — install wayvnc and tigervnc with this distro's package manager"
+        warn "No pacman here — install $(wanted_packages) with this distro's package manager"
         return
     fi
     local missing=() p
-    for p in "${PACKAGES[@]}"; do pacman -Q "$p" &>/dev/null || missing+=("$p"); done
+    for p in $(wanted_packages); do pacman -Q "$p" &>/dev/null || missing+=("$p"); done
     if [ ${#missing[@]} -eq 0 ]; then ok "All packages already installed"; return; fi
     sudo pacman -S --needed "${missing[@]}" && ok "Installed ${missing[*]}" \
         || fail "pacman failed for ${missing[*]}"
 }
 
-do_config() {
-    step "Server config ($CONF)"
+ensure_rsa_key() {
     mkdir -p "$CONF_DIR" && chmod 700 "$CONF_DIR"
-    if [ -f "$RSA_KEY" ]; then
-        ok "Encryption key already exists"
-    else
-        ssh-keygen -q -m pem -t rsa -b 3072 -N "" -f "$RSA_KEY" -C wayvnc \
-            && rm -f "$RSA_KEY.pub" && ok "Created encryption key" \
-            || { fail "Could not create $RSA_KEY"; return; }
+    [ -f "$RSA_KEY" ] && return
+    ssh-keygen -q -m pem -t rsa -b 3072 -N "" -f "$RSA_KEY" -C wayvnc \
+        && rm -f "$RSA_KEY.pub" && ok "Created encryption key"
+}
+
+# Both servers share one password, so a box with both desktops has one login.
+# An existing wayvnc password is reused for X11 rather than asking again.
+do_config() {
+    step "Server config"
+    local pw=""
+    if has_hyprland || ! has_i3; then
+        ensure_rsa_key || { fail "Could not create $RSA_KEY"; return; }
+        if [ -f "$CONF" ] && grep -q '^password=' "$CONF"; then
+            ok "wayvnc config already exists — keeping its password (menu 2 changes it)"
+        else
+            pw=$(read_password)
+            write_config "$pw" && ok "Wrote wayvnc config (user: $USER)"
+        fi
     fi
-    if [ -f "$CONF" ] && grep -q '^password=' "$CONF"; then
-        ok "Config already exists — keeping its password (menu 2 changes it)"
-        return
+    if has_i3; then
+        if [ -s "$X11_PASSWD" ]; then
+            ok "X11 password file already exists — keeping it (menu 2 changes it)"
+        else
+            command -v vncpasswd >/dev/null || { fail "vncpasswd missing — install tigervnc"; return; }
+            [ -z "$pw" ] && [ -f "$CONF" ] && pw=$(sed -n 's/^password=//p' "$CONF")
+            [ -z "$pw" ] && pw=$(read_password)
+            write_x11_passwd "$pw" && ok "Wrote X11 password file (same password; first 8 characters count)"
+        fi
     fi
-    write_config "$(read_password)" && ok "Wrote config (user: $USER)"
 }
 
 do_password() {
     step "Change password"
-    [ -f "$RSA_KEY" ] || { do_config; return; }
-    write_config "$(read_password)" && ok "Password updated"
-    if pgrep -x wayvnc >/dev/null; then do_start; fi
+    local pw; pw=$(read_password)
+    if has_hyprland || [ -f "$CONF" ]; then
+        ensure_rsa_key && write_config "$pw" && ok "wayvnc password updated"
+    fi
+    if has_i3 || [ -f "$X11_PASSWD" ]; then
+        write_x11_passwd "$pw" && ok "X11 password updated (first 8 characters count)"
+    fi
+    if pgrep -u "$USER" -x 'wayvnc|x0vncserver' >/dev/null; then do_start; fi
 }
 
 do_firewall() {
@@ -239,9 +317,33 @@ do_firewall() {
 }
 
 do_autostart() {
-    step "Autostart with Hyprland"
+    step "Autostart"
+    local added=0
+    if has_hyprland; then autostart_hyprland && added=1; fi
+    if has_i3; then autostart_i3 && added=1; fi
+    if ! has_hyprland && ! has_i3; then
+        warn "No Hyprland or i3 config found — start the VNC server from your session's autostart yourself"
+    fi
+    [ "$added" -eq 1 ] && warn "Desktop configs are in dotfiles — commit them if you want the other boxes to get them"
+}
+
+# Returns 0 only when it added a line, so do_autostart knows to mention dotfiles.
+autostart_i3() {
+    if grep -q x0vncserver "$I3_CONF"; then ok "i3 config already starts x0vncserver"; return 1; fi
+    # No -display: x0vncserver takes $DISPLAY from the session, and a literal $ in
+    # an i3 config would be read as an i3 variable.
+    cat >> "$I3_CONF" <<EOF
+
+# Remote desktop ($MARKER). Guarded so boxes without x0vncserver or its
+# machine-local password file just skip it.
+exec --no-startup-id [ -f ~/.config/tigervnc/passwd ] && command -v x0vncserver >/dev/null && x0vncserver -rfbport $PORT -rfbauth ~/.config/tigervnc/passwd -SecurityTypes TLSVnc
+EOF
+    ok "Added x0vncserver to the i3 config"
+}
+
+autostart_hyprland() {
     if [ -f "$HYPR_LUA" ]; then
-        if grep -q wayvnc "$HYPR_LUA"; then ok "hyprland.lua already starts wayvnc"; return; fi
+        if grep -q wayvnc "$HYPR_LUA"; then ok "hyprland.lua already starts wayvnc"; return 1; fi
         cat >> "$HYPR_LUA" <<EOF
 
 -- Remote desktop ($MARKER). Guarded so boxes without wayvnc or its
@@ -252,30 +354,42 @@ end)
 EOF
         ok "Added wayvnc to hyprland.lua"
     elif [ -f "$HYPR_CONF" ]; then
-        if grep -q wayvnc "$HYPR_CONF"; then ok "hyprland.conf already starts wayvnc"; return; fi
+        if grep -q wayvnc "$HYPR_CONF"; then ok "hyprland.conf already starts wayvnc"; return 1; fi
         printf '\n# Remote desktop (%s)\nexec-once = wayvnc\n' "$MARKER" >> "$HYPR_CONF"
         ok "Added wayvnc to hyprland.conf"
-    else
-        warn "No Hyprland config found — start wayvnc from your session's autostart yourself"
-        return
     fi
-    warn "hyprland config is in dotfiles — commit it if you want the other boxes to get it"
 }
 
 do_start() {
-    step "Start wayvnc"
-    command -v wayvnc >/dev/null || { fail "wayvnc isn't installed"; return; }
-    [ -f "$CONF" ] || { fail "No config yet — run setup first"; return; }
-    find_wayland_env || { fail "No Wayland session found — log in to Hyprland first"; return; }
-    if pgrep -x wayvnc >/dev/null; then
-        pkill -x wayvnc; sleep 1
-        ok "Stopped the running wayvnc"
-    fi
-    setsid -f wayvnc >/dev/null 2>&1
+    local session; session=$(running_session)
+    case $session in
+        wayland)
+            step "Start wayvnc (Hyprland session)"
+            command -v wayvnc >/dev/null || { fail "wayvnc isn't installed"; return; }
+            [ -f "$CONF" ] || { fail "No wayvnc config yet — run setup first"; return; }
+            find_wayland_env || { fail "Can't find the Hyprland session's Wayland socket"; return; }
+            stop_servers
+            setsid -f wayvnc >/dev/null 2>&1
+            wait_listening wayvnc "wayvnc -v" ;;
+        x11)
+            step "Start x0vncserver (X11 session)"
+            command -v x0vncserver >/dev/null || { fail "x0vncserver isn't installed (tigervnc)"; return; }
+            [ -s "$X11_PASSWD" ] || { fail "No X11 password file yet — run setup first"; return; }
+            find_x11_env || { fail "Can't find the X display"; return; }
+            stop_servers
+            setsid -f x0vncserver -rfbport "$PORT" -rfbauth "$X11_PASSWD" -SecurityTypes TLSVnc >/dev/null 2>&1
+            wait_listening x0vncserver "x0vncserver -rfbport $PORT -rfbauth $X11_PASSWD -SecurityTypes TLSVnc" ;;
+        none)
+            step "Start"
+            fail "No Hyprland or X11 desktop session running — log in first" ;;
+    esac
+}
+
+wait_listening() {  # wait_listening NAME DEBUG_CMD
     local i
     for i in 1 2 3 4 5; do is_listening && break; sleep 1; done
-    is_listening && ok "wayvnc is listening on port $PORT" \
-        || fail "wayvnc didn't start — run 'wayvnc -v' in a terminal to see why"
+    is_listening && ok "$1 is listening on port $PORT" \
+        || fail "$1 didn't start — run '$2' in a terminal to see why"
 }
 
 do_connect() {
@@ -283,14 +397,14 @@ do_connect() {
     command -v vncviewer >/dev/null || { fail "vncviewer missing — install tigervnc (menu 1)"; return; }
     local host; read -r -p "  Host (e.g. cachyos.local or 192.168.1.x): " host
     [ -n "$host" ] || return
-    echo "  Log in as that box's user with its VNC password."
+    echo "  Log in with that box's VNC password (Hyprland boxes also ask for its username)."
     setsid -f vncviewer "$host" >/dev/null 2>&1 && ok "Opened vncviewer → $host"
 }
 
 do_remove() {
     step "Remove"
-    confirm "Stop wayvnc, close the firewall rule and drop the autostart line?" || return
-    pgrep -x wayvnc >/dev/null && pkill -x wayvnc && ok "Stopped wayvnc"
+    confirm "Stop the VNC server, close the firewall rule and drop the autostart lines?" || return
+    stop_servers
     local subnet kind; subnet=$(lan_subnet); kind=$(firewall_kind)
     case $kind in
         ufw) sudo ufw delete allow from "$subnet" to any port "$PORT" proto tcp >/dev/null 2>&1 \
@@ -304,27 +418,51 @@ do_remove() {
         sed -i "/-- Remote desktop ($MARKER)/,/^end)$/d" "$HYPR_LUA" && ok "Removed autostart from hyprland.lua"
     elif [ -f "$HYPR_CONF" ] && grep -q "$MARKER" "$HYPR_CONF"; then
         sed -i "/# Remote desktop ($MARKER)/,/^exec-once = wayvnc$/d" "$HYPR_CONF" && ok "Removed autostart from hyprland.conf"
-    else
-        warn "Autostart line wasn't added by this script — left in place (it's guarded by the config check)"
+    elif has_hyprland && grep -qs wayvnc "$HYPR_LUA" "$HYPR_CONF"; then
+        warn "Hyprland's wayvnc line wasn't added by this script — left in place (it's guarded)"
     fi
-    if [ -d "$CONF_DIR" ] && confirm "Also delete $CONF_DIR (password + key)?"; then
+    if has_i3 && grep -q "$MARKER" "$I3_CONF"; then
+        sed -i "/# Remote desktop ($MARKER)/,/x0vncserver -rfbport/d" "$I3_CONF" && ok "Removed autostart from the i3 config"
+    elif has_i3 && grep -q x0vncserver "$I3_CONF"; then
+        warn "i3's x0vncserver line wasn't added by this script — left in place (it's guarded)"
+    fi
+    # The appended blocks start with a blank line; drop it again if it's now trailing.
+    local f
+    for f in "$HYPR_LUA" "$HYPR_CONF" "$I3_CONF"; do
+        [ -f "$f" ] && sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' "$f"
+    done
+    if [ -d "$CONF_DIR" ] && confirm "Also delete $CONF_DIR (wayvnc password + key)?"; then
         rm -rf "$CONF_DIR" && ok "Deleted $CONF_DIR"
+    fi
+    # Only the password file: the viewer keeps its own settings in the same folder.
+    if [ -f "$X11_PASSWD" ] && confirm "Also delete $X11_PASSWD?"; then
+        rm -f "$X11_PASSWD" && ok "Deleted $X11_PASSWD"
     fi
 }
 
 do_check() {
     step "Health check"
     local p
-    for p in "${PACKAGES[@]}"; do
+    for p in $(wanted_packages); do
         pacman -Q "$p" &>/dev/null && ok "$p installed" || fail "$p missing"
     done
-    if [ -f "$CONF" ]; then
-        [ "$(stat -c %a "$CONF")" = "600" ] && ok "Config present, private (600)" \
-            || warn "Config readable by others — chmod 600 $CONF"
-        grep -q '^enable_auth=true' "$CONF" && ok "Password login enabled" || fail "enable_auth isn't true"
-        [ -f "$RSA_KEY" ] && ok "Encryption key present" || fail "Encryption key missing"
-    else
-        fail "No config at $CONF"
+    if has_hyprland; then
+        if [ -f "$CONF" ]; then
+            [ "$(stat -c %a "$CONF")" = "600" ] && ok "wayvnc config present, private (600)" \
+                || warn "wayvnc config readable by others — chmod 600 $CONF"
+            grep -q '^enable_auth=true' "$CONF" && ok "wayvnc password login enabled" || fail "enable_auth isn't true"
+            [ -f "$RSA_KEY" ] && ok "wayvnc encryption key present" || fail "wayvnc encryption key missing"
+        else
+            fail "No wayvnc config at $CONF"
+        fi
+    fi
+    if has_i3; then
+        if [ -s "$X11_PASSWD" ]; then
+            [ "$(stat -c %a "$X11_PASSWD")" = "600" ] && ok "X11 password file present, private (600)" \
+                || warn "X11 password file readable by others — chmod 600 $X11_PASSWD"
+        else
+            fail "No X11 password file at $X11_PASSWD"
+        fi
     fi
 
     local subnet kind; subnet=$(lan_subnet); kind=$(firewall_kind)
@@ -336,14 +474,22 @@ do_check() {
         none) warn "No active firewall" ;;
     esac
 
-    { grep -qs wayvnc "$HYPR_LUA" || grep -qs wayvnc "$HYPR_CONF"; } \
-        && ok "Starts with Hyprland" || warn "Not in Hyprland autostart"
-    is_listening && ok "Listening on port $PORT" || fail "Not listening on port $PORT"
+    if has_hyprland; then
+        { grep -qs wayvnc "$HYPR_LUA" || grep -qs wayvnc "$HYPR_CONF"; } \
+            && ok "wayvnc starts with Hyprland" || warn "wayvnc not in Hyprland autostart"
+    fi
+    if has_i3; then
+        grep -q x0vncserver "$I3_CONF" && ok "x0vncserver starts with i3" || warn "x0vncserver not in i3 autostart"
+    fi
+    local server; server=$(pgrep -u "$USER" -x 'wayvnc|x0vncserver' -l | awk '{print $2; exit}')
+    is_listening && ok "Listening on port $PORT${server:+ ($server, $(running_session) session)}" \
+        || fail "Not listening on port $PORT (session: $(running_session))"
 
     echo ""
     echo "  Connect from Linux:   vncviewer $(hostname).local     (or $(lan_ip))"
     echo "  Connect from Windows: TigerVNC Viewer → $(lan_ip)"
-    echo "  Login: $USER + the password in $CONF"
+    has_hyprland && echo "  Hyprland login: $USER + the password in $CONF"
+    has_i3 && echo "  i3 login: the same password (only its first 8 characters count)"
     echo ""
     [ "$FAILURES" -eq 0 ] && echo "${GRN}All checks passed.${RST}" \
         || echo "${RED}$FAILURES check(s) failed.${RST}"
