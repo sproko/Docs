@@ -17,6 +17,9 @@
 #   ./yubikey-setup.sh --pin          # set/check the FIDO2 PIN on each key
 #   ./yubikey-setup.sh --ssh          # create a resident SSH key on each key
 #   ./yubikey-setup.sh --restore      # new PC: pull resident SSH keys off a key
+#   ./yubikey-setup.sh --connect      # let the YubiKey log in to another box from here
+#                                     # (or --connect=[user@]host)
+#   ./yubikey-setup.sh --sshd         # let other boxes SSH into this one
 #   ./yubikey-setup.sh --pam-sudo     # opt-in: touch YubiKey for sudo
 #   ./yubikey-setup.sh --check-only   # health check, changes nothing
 #
@@ -36,6 +39,8 @@ set -uo pipefail
 # ============================================================================
 MODE=""
 SSH_APP_ARG=""
+CONNECT_ARG=""
+CONNECT_GIVEN=0
 for arg in "$@"; do
     case $arg in
         --full)        MODE="full" ;;
@@ -43,6 +48,9 @@ for arg in "$@"; do
         --pin)         MODE="pin" ;;
         --ssh)         MODE="ssh" ;;
         --restore)     MODE="restore" ;;
+        --connect)     MODE="connect" ;;
+        --connect=*)   MODE="connect"; CONNECT_ARG="${arg#*=}"; CONNECT_GIVEN=1 ;;
+        --sshd)        MODE="sshd" ;;
         --pam-sudo)    MODE="pam" ;;
         --check-only)  MODE="check" ;;
         --ssh-app=*)   SSH_APP_ARG="${arg#*=}" ;;
@@ -53,30 +61,35 @@ done
 # arguments from a pipe/script) still prints the usage text below.
 if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
     echo ""
-    echo "YubiKey setup — $(hostname)"
+    echo "YubiKey setup — $HOSTNAME"
     echo ""
     echo "  1) Add this machine to a YubiKey that is already set up"
     echo "     (packages, copy its SSH key here, check — creates nothing on the key)"
     echo "  2) Set up a new YubiKey (PIN, SSH key, check)"
     echo "  3) Touch for sudo"
     echo "  4) Check only (changes nothing)"
+    echo "  5) Connect this machine to another box"
+    echo "     (copy the public key there, test it, update ~/.ssh/config)"
+    echo "  6) Let other boxes connect to this one (starts the SSH server)"
     echo "  q) Quit"
     echo ""
     while [ -z "$MODE" ]; do
-        read -r -p "  Choose [1-4, q]: " choice || exit 0
+        read -r -p "  Choose [1-6, q]: " choice || exit 0
         case $choice in
             1)   MODE="add" ;;
             2)   MODE="new" ;;
             3)   MODE="pam" ;;
             4)   MODE="check" ;;
+            5)   MODE="connect" ;;
+            6)   MODE="sshd" ;;
             q|Q) exit 0 ;;
-            *)   echo "  Please enter 1, 2, 3, 4 or q." ;;
+            *)   echo "  Please enter a number from 1 to 6, or q." ;;
         esac
     done
 fi
 
 if [ -z "$MODE" ]; then
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
     echo ""
     echo "  --ssh-app=NAME   Label for resident SSH keys (default: ssh:\$USER)."
     echo "                   A label already on the YubiKey is skipped, never replaced."
@@ -88,11 +101,12 @@ fi
 # ============================================================================
 PACKAGES=(yubikey-manager libfido2 pcsclite ccid pam-u2f openssh)
 SSH_DIR="$HOME/.ssh"
+SSH_CONFIG="$SSH_DIR/config"
 SSH_APP="${SSH_APP_ARG:-ssh:$USER}"
-SSH_COMMENT="$USER@$(hostname)-yubikey"
+SSH_COMMENT="$USER@$HOSTNAME-yubikey"
 U2F_DIR="$HOME/.config/Yubico"
 U2F_KEYS="$U2F_DIR/u2f_keys"
-PAM_ORIGIN="pam://$(hostname)"
+PAM_ORIGIN="pam://$HOSTNAME"
 PAM_SUDO="/etc/pam.d/sudo"
 
 # ============================================================================
@@ -232,9 +246,8 @@ do_ssh() {
     mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
     for_each_key ssh_for_key
     echo ""
-    echo "  Next: copy each .pub to the home boxes, e.g."
-    echo "    ssh-copy-id -i $SSH_DIR/id_ed25519_sk_<serial>.pub user@host"
-    echo "  Add an IdentityFile line per key in ~/.ssh/config so any key works."
+    echo "  Next: ./yubikey-setup.sh --connect  (copies the public key to another box,"
+    echo "  tests it and updates ~/.ssh/config)"
 }
 
 # Same SSH key? Compares public keys: the private files differ on every download.
@@ -268,7 +281,7 @@ install_restored() {
     fi
     if mv "$f" "$dest" && mv "$f.pub" "$dest.pub" && chmod 600 "$dest"; then
         ok "Restored $dest"
-        echo "    To use it, add to ~/.ssh/config:  IdentityFile $dest"
+        echo "    To use it, run ./yubikey-setup.sh --connect"
     else
         fail "Could not write $dest"
     fi
@@ -279,7 +292,8 @@ do_restore() {
     mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
     local serial
     serial=$(wait_for_single_key) || return
-    local tmp; tmp=$(mktemp -d)
+    # Without this check a failed mktemp would leave the keys in the current folder.
+    local tmp; tmp=$(mktemp -d) && [ -d "$tmp" ] || { fail "Could not create a temporary folder"; return; }
     # ssh-keygen -K writes the handles into the current directory.
     if (cd "$tmp" && ssh-keygen -K -N ""); then
         local f found=0
@@ -293,6 +307,207 @@ do_restore() {
         fail "Nothing restored (wrong PIN, or no resident keys on $serial)"
     fi
     rm -rf "$tmp"   # may still hold handles that were not installed
+}
+
+# These values go into commands and ~/.ssh/config, so allow only plain names.
+valid_host() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9:][A-Za-z0-9.:_-]*$ ]]; }
+valid_user() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; }
+
+# Sets KEYS to the YubiKey key files to use (several when there are backup keys).
+choose_keys() {
+    local f found=() i ans
+    for f in "$SSH_DIR"/id_ed25519_sk_*; do
+        [[ "$f" == *.pub || "$f" == *.bak-* ]] && continue
+        [ -f "$f" ] && [ -f "$f.pub" ] && found+=("$f")
+    done
+    if [ "${#found[@]}" -eq 0 ]; then
+        fail "No YubiKey SSH key files in $SSH_DIR — run option 1 (or --restore) first"
+        return 1
+    fi
+    KEYS=("${found[@]}")
+    [ "${#found[@]}" -eq 1 ] && return 0
+    echo "  Several YubiKey SSH keys are on this PC:"
+    for i in "${!found[@]}"; do echo "    $((i+1))) $(basename "${found[$i]}")"; done
+    while true; do
+        read -r -p "  Which one? [1-${#found[@]}, a = all, q]: " ans || return 1
+        case $ans in
+            a|A) return 0 ;;
+            q|Q) return 1 ;;
+        esac
+        if [[ "$ans" =~ ^[1-9][0-9]?$ ]] && [ "$ans" -le "${#found[@]}" ]; then
+            KEYS=("${found[$((ans-1))]}")
+            return 0
+        fi
+    done
+}
+
+# Does a Host line in ~/.ssh/config name this box? (exact names, not wildcards)
+host_in_config() {
+    [ -f "$SSH_CONFIG" ] && awk -v h="$1" '
+        { sub(/^[ \t]+/, ""); sub(/\r$/, "") }
+        tolower($0) ~ /^host[ \t=]/ {
+            sub(/^[A-Za-z]+[ \t]*=?[ \t]*/, ""); gsub(/"/, "")
+            n = split($0, a, /[ \t]+/)
+            for (i = 1; i <= n; i++) if (tolower(a[i]) == tolower(h)) found = 1
+        }
+        END { exit !found }' "$SSH_CONFIG"
+}
+
+config_block() {  # config_block <host> <user>, uses KEYS
+    local k
+    echo "Host $1"
+    echo "    User $2"
+    for k in "${KEYS[@]}"; do echo "    IdentityFile ~/.ssh/$(basename "$k")"; done
+    echo "    IdentitiesOnly yes"
+}
+
+# ssh uses the first value it finds, so an earlier "Host *" can beat our block.
+check_config() {  # check_config <host> <user>
+    local host="$1" user="$2" got k bad=0
+    got=$(ssh -G "$host" 2>/dev/null)
+    echo "$got" | grep -qxF "user $user" || bad=1
+    echo "$got" | grep -qxF "identitiesonly yes" || bad=1
+    for k in "${KEYS[@]}"; do
+        echo "$got" | grep -qxF -e "identityfile ~/.ssh/$(basename "$k")" -e "identityfile $k" || bad=1
+    done
+    return $bad
+}
+
+update_config() {  # update_config <host> <user>
+    local host="$1" user="$2" block existed=0
+    block=$(config_block "$host" "$user")
+    if host_in_config "$host"; then
+        if check_config "$host" "$user"; then
+            ok "$SSH_CONFIG is already set up for $host"
+        else
+            warn "$SSH_CONFIG already has a Host entry for $host — not changing it"
+            echo "  To use the YubiKey there, edit that entry to match:"
+            echo ""
+            echo "$block" | sed 's/^/    /'
+        fi
+        return
+    fi
+    echo ""
+    echo "  To make 'ssh $host' use the YubiKey, this goes at the end of $SSH_CONFIG:"
+    echo ""
+    echo "$block" | sed 's/^/    /'
+    echo ""
+    confirm "Add it?" || { warn "Config not changed"; return; }
+
+    if [ -e "$SSH_CONFIG" ]; then
+        existed=1
+        local bak; bak="$SSH_CONFIG.bak-$(date +%Y%m%d%H%M%S)"
+        cp -pL "$SSH_CONFIG" "$bak" || { fail "Could not back up $SSH_CONFIG — not changed"; return; }
+        ok "Backup: $bak"
+    fi
+    # >> rather than replacing the file: a symlinked config stays a symlink.
+    {
+        if [ "$existed" -eq 1 ] && [ -s "$SSH_CONFIG" ]; then
+            [ -n "$(tail -c1 "$SSH_CONFIG")" ] && echo ""
+            echo ""
+        fi
+        echo "$block"
+    } >> "$SSH_CONFIG" && chmod 600 "$SSH_CONFIG" || { fail "Could not write $SSH_CONFIG"; return; }
+
+    if check_config "$host" "$user"; then
+        ok "Added — from now on: ssh $host"
+    else
+        warn "Added, but an earlier entry in your SSH config overrides part of it."
+        echo "    'ssh -G $host' shows what ssh will use; move the new block above that entry."
+    fi
+}
+
+connect_box() {  # connect_box <host> <user>
+    local host="$1" user="$2" k args=()
+    echo ""
+    echo "  If ssh asks whether to trust $host, compare the fingerprint with what this"
+    echo "  prints on $host, then answer yes:"
+    echo "    ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
+    echo "  Copying normally asks for $user's login password on $host."
+    for k in "${KEYS[@]}"; do
+        args+=(-i "$k")
+        if ssh-copy-id -i "$k.pub" "$user@$host"; then
+            ok "$host has the public key $(basename "$k").pub"
+        else
+            fail "Could not copy the key to $host"
+            echo "    Is it on, and is its SSH server running? (option 6 or --sshd, run on $host)"
+            return
+        fi
+    done
+
+    step "Testing $user@$host — enter the YubiKey PIN, then touch it when it blinks"
+    # Only the YubiKey may log in here, or the test proves nothing: no password, no
+    # already-open connection, and no other keys from the config (-F none) unless the
+    # box has its own entry, which may hold an address or port we need.
+    host_in_config "$host" || args+=(-F none)
+    if ssh -n "${args[@]}" -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
+        -o ControlPath=none "$user@$host" true; then
+        ok "Logged in to $host with the YubiKey"
+    else
+        fail "Test login to $host failed — $SSH_CONFIG not changed"
+        return
+    fi
+    update_config "$host" "$user"
+}
+
+do_connect() {
+    step "Connect this machine to another box"
+    echo "  Uses the SSH key you already have. It creates no key and changes nothing"
+    echo "  on the YubiKey, so options 1 and 2 don't need to be run again."
+    KEYS=()
+    choose_keys || return
+    local host user
+    if [ "$CONNECT_GIVEN" -eq 1 ]; then
+        host="${CONNECT_ARG##*@}"; user="$USER"
+        [[ "$CONNECT_ARG" == *@* ]] && user="${CONNECT_ARG%@*}"
+        if ! valid_host "$host" || ! valid_user "$user"; then
+            fail "Not a valid [user@]host: '$CONNECT_ARG'"
+            return
+        fi
+        connect_box "$host" "$user"
+        echo ""
+        confirm "Connect to another box?" || return
+    fi
+    while true; do
+        while true; do
+            read -r -p "  Box name or IP address (q to stop): " host || return
+            [ "$host" = "q" ] && return
+            valid_host "$host" && break
+            echo "  Letters, digits, dots, dashes, underscores and colons only."
+        done
+        while true; do
+            read -r -p "  Username on $host [$USER]: " user || return
+            user="${user:-$USER}"
+            valid_user "$user" && break
+            echo "  Letters, digits, dots, dashes and underscores only."
+        done
+        connect_box "$host" "$user"
+        echo ""
+        confirm "Connect to another box?" || return
+    done
+}
+
+do_sshd() {
+    step "Let other boxes connect to this one"
+    command -v sshd >/dev/null || { fail "openssh is not installed — run option 1 or --packages first"; return; }
+    if systemctl is-active --quiet sshd && systemctl is-enabled --quiet sshd; then
+        ok "The SSH server is already running and starts at boot"
+    else
+        echo "  This starts the SSH server now and at every boot. Its settings, including"
+        echo "  password login, stay as they are."
+        confirm "Start it?" || return
+        sudo systemctl enable --now sshd
+        systemctl is-active --quiet sshd && ok "The SSH server is running" \
+            || { fail "The SSH server is not running (see: systemctl status sshd)"; return; }
+    fi
+    if systemctl is-active --quiet ufw; then
+        warn "ufw is active. If other boxes can't connect:  sudo ufw allow ssh"
+    fi
+    if systemctl is-active --quiet firewalld; then
+        warn "firewalld is active. If other boxes can't connect:"
+        echo "    sudo firewall-cmd --permanent --add-service=ssh && sudo firewall-cmd --reload"
+    fi
+    echo "  Next: on the box you want to connect FROM, run option 5 (--connect)."
 }
 
 pam_for_key() {
@@ -370,13 +585,16 @@ do_check() {
 case $MODE in
     full)     do_packages; do_pin; do_ssh; do_check ;;
     # add must stay free of do_pin/do_ssh: it only reads from the YubiKey.
-    add)      do_packages; do_restore; do_check ;;
+    add)      do_packages; do_restore; do_check
+              [ "$FAILURES" -eq 0 ] && echo "  Next: option 5 (--connect) to reach another box from here." ;;
     new)      command -v ykman >/dev/null || do_packages
               do_pin; do_ssh; do_check ;;
     packages) do_packages ;;
     pin)      do_pin ;;
     ssh)      do_ssh ;;
     restore)  do_restore ;;
+    connect)  do_connect ;;
+    sshd)     do_sshd ;;
     pam)      do_pam ;;
     check)    do_check ;;
 esac
