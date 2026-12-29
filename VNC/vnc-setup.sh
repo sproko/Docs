@@ -415,7 +415,11 @@ do_connect() {
     local host; read -r -p "  Host (e.g. cachyos.local or 192.168.1.x): " host
     [ -n "$host" ] || return
     echo "  Log in with that box's VNC password (Hyprland boxes also ask for its username)."
-    setsid -f vncviewer "$host" >/dev/null 2>&1 && ok "Opened vncviewer → $host"
+    echo "  Opens full screen — F8 for the menu (leave full screen, disconnect)."
+    # AlwaysCursor: some servers send an invisible cursor, and the viewer then
+    # hides the local mouse too. Full screen because TigerVNC can't scale.
+    setsid -f vncviewer -FullScreen -AlwaysCursor -CursorType=System "$host" >/dev/null 2>&1 \
+        && ok "Opened vncviewer → $host"
 }
 
 do_remove() {
