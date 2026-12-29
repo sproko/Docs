@@ -134,7 +134,15 @@ firewall_kind() {
     else echo none; fi
 }
 
-is_listening() { ss -ltn "sport = :$PORT" | grep -q LISTEN; }
+# Reads /proc rather than ss: ss needs the tcp_diag module, which can't load after a
+# kernel upgrade until reboot (the running kernel's module tree is gone), so ss
+# reported "not listening" while wayvnc was up. State 0A = LISTEN, port in hex.
+is_listening() {
+    local hexport
+    hexport=$(printf '%04X' "$PORT")
+    awk -v p=":$hexport" 'NR>1 && $4=="0A" && substr($2, length($2)-4)==p {f=1} END {exit !f}' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
 
 # Which desktops this box has a config for. Decides what setup prepares, so a
 # box that boots into either one works whichever it's in.
