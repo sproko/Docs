@@ -40,6 +40,13 @@
 # the first failure.
 set -uo pipefail
 
+# Under sudo, $USER and $HOME are root's, so session detection finds no desktop
+# and the Hyprland/wayvnc steps are silently skipped while the rest "passes".
+if [ "$EUID" -eq 0 ]; then
+    echo "Run this as your own user, not with sudo — it calls sudo itself where needed." >&2
+    exit 1
+fi
+
 # ============================================================================
 # FLAGS
 # ============================================================================
