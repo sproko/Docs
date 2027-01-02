@@ -11,7 +11,7 @@
 # instead of showing your desktop.
 #
 # Security: password login over an encrypted connection (wayvnc: username +
-# password with RSA-AES; x0vncserver: VNC password inside TLS — only its first
+# password with RSA-AES or TLS; x0vncserver: VNC password inside TLS — only its first
 # 8 characters count, a VNC protocol limit), and the firewall only lets the home
 # LAN reach the port.
 # Nothing is exposed to the internet; from outside, use an SSH tunnel:
@@ -25,6 +25,7 @@
 #   ./vnc-setup.sh --password      # set a new password and restart the server
 #   ./vnc-setup.sh --start         # start (or restart) the server now
 #   ./vnc-setup.sh --connect       # connect to another box with vncviewer
+#   ./vnc-setup.sh --remmina       # connect with Remmina, scaled to fit this screen
 #   ./vnc-setup.sh --remove        # stop, close the firewall, drop autostart
 #   ./vnc-setup.sh --check-only    # health check, changes nothing
 #
@@ -57,6 +58,7 @@ for arg in "$@"; do
         --password)   MODE="password" ;;
         --start)      MODE="start" ;;
         --connect)    MODE="connect" ;;
+        --remmina)    MODE="remmina" ;;
         --remove)     MODE="remove" ;;
         --check-only) MODE="check" ;;
     esac
@@ -74,10 +76,11 @@ if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
     echo "  4) Connect to another box"
     echo "  5) Check only (changes nothing)"
     echo "  6) Remove (stop, close firewall, drop autostart)"
+    echo "  7) Connect with Remmina (scales a big desktop to fit this screen)"
     echo "  q) Quit"
     echo ""
     while [ -z "$MODE" ]; do
-        read -r -p "  Choose [1-6, q]: " choice || exit 0
+        read -r -p "  Choose [1-7, q]: " choice || exit 0
         case $choice in
             1)   MODE="full" ;;
             2)   MODE="password" ;;
@@ -85,14 +88,15 @@ if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
             4)   MODE="connect" ;;
             5)   MODE="check" ;;
             6)   MODE="remove" ;;
+            7)   MODE="remmina" ;;
             q|Q) exit 0 ;;
-            *)   echo "  Please enter 1-6 or q." ;;
+            *)   echo "  Please enter 1-7 or q." ;;
         esac
     done
 fi
 
 if [ -z "$MODE" ]; then
-    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 fi
 
@@ -103,6 +107,9 @@ PORT=5900
 CONF_DIR="$HOME/.config/wayvnc"
 CONF="$CONF_DIR/config"
 RSA_KEY="$CONF_DIR/rsa_key.pem"
+TLS_KEY="$CONF_DIR/tls_key.pem"
+TLS_CERT="$CONF_DIR/tls_cert.pem"
+REMMINA_DIR="$HOME/.local/share/remmina"
 X11_DIR="$HOME/.config/tigervnc"
 X11_PASSWD="$X11_DIR/passwd"
 HYPR_LUA="$HOME/.config/hypr/hyprland.lua"
@@ -236,13 +243,16 @@ write_config() {  # write_config PASSWORD
     ( umask 077; cat > "$CONF" <<EOF
 # wayvnc server config for $(hostname) — $MARKER.
 # Machine-local: holds a password, keep out of dotfiles.
-# RSA-AES encryption (rsa_private_key_file) works with TigerVNC on Linux and Windows.
+# RSA-AES (rsa_private_key_file) and TLS (certificate_file) are both offered:
+# Remmina only speaks TLS; RealVNC on a phone needs RSA-AES.
 address=0.0.0.0
 port=$PORT
 enable_auth=true
 username=$USER
 password=$1
 rsa_private_key_file=$RSA_KEY
+private_key_file=$TLS_KEY
+certificate_file=$TLS_CERT
 EOF
     )
 }
@@ -270,6 +280,30 @@ ensure_rsa_key() {
         && rm -f "$RSA_KEY.pub" && ok "Created encryption key"
 }
 
+# Clients check the name they connected to against the certificate, so it lists
+# every name this box is likely to be reached by.
+ensure_tls_cert() {
+    mkdir -p "$CONF_DIR" && chmod 700 "$CONF_DIR"
+    [ -s "$TLS_KEY" ] && [ -s "$TLS_CERT" ] && return
+    local h ip san
+    h=$(hostname -s 2>/dev/null || hostname); ip=$(lan_ip)
+    san="DNS:$h,DNS:$h.local,DNS:$h.localdomain,DNS:localhost,IP:127.0.0.1${ip:+,IP:$ip}"
+    ( umask 077; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 \
+        -days 3650 -nodes -keyout "$TLS_KEY" -out "$TLS_CERT" \
+        -subj "/CN=$h" -addext "subjectAltName=$san" 2>/dev/null ) \
+        && ok "Created TLS certificate for $h"
+}
+
+# For configs written before TLS was added.
+add_tls_to_config() {
+    grep -q '^certificate_file=' "$CONF" && return
+    [ -z "$(tail -c1 "$CONF")" ] || echo >> "$CONF"
+    printf 'private_key_file=%s\ncertificate_file=%s\n' "$TLS_KEY" "$TLS_CERT" >> "$CONF" \
+        && ok "Added TLS to the existing wayvnc config"
+}
+
+cert_fingerprint() { openssl x509 -in "$1" -noout -fingerprint -sha256 | cut -d= -f2; }
+
 # Both servers share one password, so a box with both desktops has one login.
 # An existing wayvnc password is reused for X11 rather than asking again.
 do_config() {
@@ -277,8 +311,10 @@ do_config() {
     local pw=""
     if has_hyprland || ! has_i3; then
         ensure_rsa_key || { fail "Could not create $RSA_KEY"; return; }
+        ensure_tls_cert || { fail "Could not create $TLS_CERT"; return; }
         if [ -f "$CONF" ] && grep -q '^password=' "$CONF"; then
             ok "wayvnc config already exists — keeping its password (menu 2 changes it)"
+            add_tls_to_config || fail "Could not add TLS to $CONF"
         else
             pw=$(read_password)
             write_config "$pw" && ok "Wrote wayvnc config (user: $USER)"
@@ -300,7 +336,7 @@ do_password() {
     step "Change password"
     local pw; pw=$(read_password)
     if has_hyprland || [ -f "$CONF" ]; then
-        ensure_rsa_key && write_config "$pw" && ok "wayvnc password updated"
+        ensure_rsa_key && ensure_tls_cert && write_config "$pw" && ok "wayvnc password updated"
     fi
     if has_i3 || [ -f "$X11_PASSWD" ]; then
         write_x11_passwd "$pw" && ok "X11 password updated (first 8 characters count)"
@@ -422,6 +458,117 @@ do_connect() {
         && ok "Opened vncviewer → $host"
 }
 
+# Prints the certificate a VNC server presents, without logging in.
+# Exit 3: reachable, but its TLS doesn't use a certificate (x0vncserver).
+# Exit 4: reachable, but no TLS at all (wayvnc set up before TLS was added).
+fetch_vnc_cert() {  # fetch_vnc_cert HOST
+    python3 - "$1" "$PORT" <<'EOF'
+import socket, ssl, sys
+
+def read(s, n):
+    data = b""
+    while len(data) < n:
+        chunk = s.recv(n - len(data))
+        if not chunk:
+            sys.exit(1)
+        data += chunk
+    return data
+
+try:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 5)
+    read(s, 12)
+    s.sendall(b"RFB 003.008\n")
+    if 19 not in read(s, read(s, 1)[0]):          # VeNCrypt
+        sys.exit(4)
+    s.sendall(b"\x13")
+    read(s, 2)
+    s.sendall(b"\x00\x02")
+    if read(s, 1) != b"\x00":
+        sys.exit(1)
+    raw = read(s, 4 * read(s, 1)[0])
+    subtypes = [int.from_bytes(raw[i:i+4], "big") for i in range(0, len(raw), 4)]
+    x509 = [t for t in subtypes if t in (260, 261, 262)]
+    if not x509:
+        sys.exit(3)
+    s.sendall(x509[0].to_bytes(4, "big"))
+    if read(s, 1) != b"\x01":
+        sys.exit(1)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE               # the user checks the fingerprint
+    with ctx.wrap_socket(s) as t:
+        print(ssl.DER_cert_to_PEM_cert(t.getpeercert(True)), end="")
+except OSError as e:
+    print(e, file=sys.stderr)
+    sys.exit(1)
+EOF
+}
+
+# TigerVNC's viewer can't scale; Remmina can. It won't accept a self-signed
+# certificate without a local copy, so fetch it once and pin it, as ssh does.
+do_remmina() {
+    step "Connect with Remmina"
+    local p missing=()
+    for p in remmina libvncserver python openssl; do  # libvncserver: Remmina's VNC plugin needs it
+        pacman -Q "$p" &>/dev/null || missing+=("$p")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        sudo pacman -S --needed "${missing[@]}" || { fail "pacman failed for ${missing[*]}"; return; }
+    fi
+
+    local host user new rc cert profile
+    read -r -p "  Host (e.g. cachyos-i5): " host
+    [ -n "$host" ] || return
+    [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { fail "Just a host name or IP address, please"; return; }
+    cert="$REMMINA_DIR/vnc-$host.pem"; profile="$REMMINA_DIR/vnc-$host.remmina"
+
+    new=$(fetch_vnc_cert "$host"); rc=$?
+    case $rc in
+        0) pin_cert "$new" "$cert" || return ;;
+        3) cert="" ;;
+        4) fail "$host doesn't offer TLS yet — run this script's setup (menu 1) on $host first"; return ;;
+        *) fail "Couldn't reach a VNC server on $host port $PORT"; return ;;
+    esac
+
+    mkdir -p "$REMMINA_DIR"
+    if [ -f "$profile" ]; then
+        ok "Using the existing Remmina profile"
+    else
+        read -r -p "  Username on $host [$USER]: " user
+        ( umask 077; cat > "$profile" <<EOF
+[remmina]
+name=$host
+protocol=VNC
+server=$host:$PORT
+username=${user:-$USER}
+cacert=$cert
+scale=1
+quality=9
+colordepth=32
+EOF
+        ) && ok "Wrote Remmina profile $profile"
+    fi
+    [ -n "$cert" ] && echo "  If Remmina asks for certificate files, only the CA certificate is needed: $cert"
+    setsid -f remmina -c "$profile" >/dev/null 2>&1 && ok "Opened Remmina → $host"
+}
+
+pin_cert() {  # pin_cert PEM FILE
+    local tmp; tmp=$(mktemp) || return 1
+    printf '%s\n' "$1" > "$tmp"
+    if [ -f "$2" ] && [ "$(cert_fingerprint "$tmp")" = "$(cert_fingerprint "$2")" ]; then
+        rm -f "$tmp"; return 0
+    fi
+    [ -f "$2" ] && warn "The certificate has CHANGED since last time. Expected only if that box was set up again."
+    echo "  Certificate fingerprint (compare with menu 5 on that box):"
+    echo "    $(cert_fingerprint "$tmp")"
+    if confirm "Trust it?"; then
+        mkdir -p "$(dirname "$2")" && install -m 600 "$tmp" "$2"
+    else
+        rm -f "$tmp"; return 1
+    fi
+    rm -f "$tmp"
+}
+
 do_remove() {
     step "Remove"
     confirm "Stop the VNC server, close the firewall rule and drop the autostart lines?" || return
@@ -473,6 +620,12 @@ do_check() {
                 || warn "wayvnc config readable by others — chmod 600 $CONF"
             grep -q '^enable_auth=true' "$CONF" && ok "wayvnc password login enabled" || fail "enable_auth isn't true"
             [ -f "$RSA_KEY" ] && ok "wayvnc encryption key present" || fail "wayvnc encryption key missing"
+            if grep -q '^certificate_file=' "$CONF" && [ -s "$TLS_CERT" ]; then
+                ok "wayvnc TLS certificate present"
+                echo "      fingerprint: $(cert_fingerprint "$TLS_CERT")"
+            else
+                warn "wayvnc has no TLS certificate, so Remmina can't connect — menu 1 adds it"
+            fi
         else
             fail "No wayvnc config at $CONF"
         fi
@@ -524,6 +677,7 @@ case $MODE in
     password) do_password ;;
     start)    do_start ;;
     connect)  do_connect ;;
+    remmina)  do_remmina ;;
     remove)   do_remove ;;
     check)    do_check ;;
 esac
